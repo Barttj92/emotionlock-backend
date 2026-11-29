@@ -1261,6 +1261,12 @@ async function getDeals(accountId, region, fromTime, toTime) {
 // Cached per user for 10 minutes. Small skews (under 30 min) are ignored.
 const TIME_SKEW_TTL_MS = 10 * 60 * 1000;
 const TIME_SKEW_MIN_MS = 30 * 60 * 1000;
+// A change of an already known skew is only applied when a second
+// measurement at least 3 minutes later gives the same value (raw difference
+// within 90 seconds). A live clock agrees with itself, a tick frozen at
+// market close does not, because it falls further behind every minute.
+const TIME_SKEW_CONFIRM_GAP_MS = 3 * 60 * 1000;
+const TIME_SKEW_CONFIRM_TOLERANCE_MS = 90 * 1000;
 
 async function getServerTime(accountId, region) {
     if (isLegacyMt5AccountId(accountId)) return null;
@@ -1334,6 +1340,21 @@ async function getMetaTimeSkewMs(userId, user) {
             if (candidate !== undefined) skew += assumed - candidate;
         }
     }
+
+    if (skew !== (user.timeSkewMs || 0) && user.timeSkewMs != null) {
+        const p = user.timeSkewPending;
+        const confirmed = p && p.skew === skew
+            && Date.now() - p.at >= TIME_SKEW_CONFIRM_GAP_MS
+            && Math.abs(p.raw - clockRaw) <= TIME_SKEW_CONFIRM_TOLERANCE_MS;
+        if (!confirmed) {
+            user.timeSkewPending = { skew, raw: clockRaw, at: Date.now() };
+            // Measure again in TIME_SKEW_CONFIRM_GAP_MS instead of the full TTL.
+            user.timeSkewCheckedAt = Date.now() - TIME_SKEW_TTL_MS + TIME_SKEW_CONFIRM_GAP_MS;
+            console.log(`[time-skew] ${userId.slice(0,8)}: new offset ${(skew / HOUR).toFixed(2)}h measured, waiting for confirmation (keeping ${((user.timeSkewMs || 0) / HOUR).toFixed(2)}h)`);
+            return user.timeSkewMs || 0;
+        }
+    }
+    user.timeSkewPending = null;
 
     if (skew !== (user.timeSkewMs || 0)) {
         const h = (ms) => (ms / HOUR).toFixed(2);

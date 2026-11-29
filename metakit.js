@@ -566,6 +566,11 @@ async function quoteServerTime(prefixedId) {
             // Anything else is a stale tick (weekend, closed market).
             const diff = t - Date.now();
             if (!Number.isFinite(t) || diff < -2 * 3600 * 1000 || diff > 4 * 3600 * 1000) continue;
+            // A live broker clock sits a whole number of quarter hours from
+            // real UTC (plus a few seconds of tick lag). A tick frozen at
+            // market close drifts away from that, so it is treated as stale.
+            const QUARTER = 15 * 60 * 1000;
+            if (Math.abs(diff - Math.round(diff / QUARTER) * QUARTER) > 3 * 60 * 1000) continue;
             quoteSymbolByAccount.set(rawId, symbol);
             return { time: new Date(t).toISOString() };
         } catch { /* try next symbol */ }
