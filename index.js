@@ -1278,6 +1278,11 @@ async function getServerTime(accountId, region) {
 // with both their "UTC" time and the broker wall-clock time. Read-only, no
 // effect on counting. Lets support verify clock skew per broker from the logs.
 async function logTimeDiagnostics(userId, user) {
+    // Diagnostic only, costs a quote lookup (up to 8 symbols) and a 4-day deal
+    // fetch per user. On a restart that burst pushed MetaKit past its limit of
+    // 120 requests per minute, so the time offset could not be measured and
+    // the seed fell back to 0. Off unless TIME_DIAG=1 is set on Railway.
+    if (process.env.TIME_DIAG !== '1') return;
     if (user.timeDiagLogged) return;
     user.timeDiagLogged = true;
     try {
