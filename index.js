@@ -1308,11 +1308,57 @@ function parseBrokerWallClock(str) {
     return Date.parse(str.trim().replace(' ', 'T') + 'Z');
 }
 
+// The confirmed offset is stored per MT5 account (purchases.time_skew_ms,
+// migration 024), so a restart starts from it instead of from 0. Without this
+// the first measurement after a restart was used unconfirmed: on a weekend a
+// frozen MetaKit tick could set a wrong offset, and when MetaKit was
+// unreachable the seed fell back to 0 and counted yesterday's deals as today's
+// (78C0C833 on 29 Nov: 22 -> 42 trades). Own select/update calls, so a missing
+// column can never break other reads or writes.
+async function loadStoredTimeSkew(userId, accountId) {
+    const { data, error } = await supabase
+        .from('purchases')
+        .select('time_skew_ms, time_skew_account_id')
+        .eq('user_id', userId)
+        .maybeSingle();
+    if (error || !data) return null;
+    if (data.time_skew_account_id !== accountId) return null;
+    const ms = Number(data.time_skew_ms);
+    return data.time_skew_ms === null || !Number.isFinite(ms) ? null : ms;
+}
+
+async function saveStoredTimeSkew(userId, user, skew) {
+    if (user.timeSkewStored === skew && user.timeSkewStoredFor === user.metaApiAccountId) return;
+    const { error } = await supabase
+        .from('purchases')
+        .update({ time_skew_ms: skew, time_skew_account_id: user.metaApiAccountId })
+        .eq('user_id', userId);
+    if (error) {
+        console.log(`[time-skew] ${userId.slice(0,8)}: save failed: ${error.message}`);
+        return;
+    }
+    user.timeSkewStored = skew;
+    user.timeSkewStoredFor = user.metaApiAccountId;
+}
+
 async function getMetaTimeSkewMs(userId, user) {
     // A skew learned from a live trade (see selectTodayDeals) wins until the
     // user switches account or the server restarts.
     if (user.timeSkewLearnedFor && user.timeSkewLearnedFor === user.metaApiAccountId) {
         return user.timeSkewMs || 0;
+    }
+    // After a restart: start from the stored, confirmed offset for this
+    // account. A different measurement then needs the second, equal
+    // measurement below (D-068) before it replaces it.
+    if (user.timeSkewMs == null && user.timeSkewLoadedFor !== user.metaApiAccountId) {
+        user.timeSkewLoadedFor = user.metaApiAccountId;
+        const stored = await loadStoredTimeSkew(userId, user.metaApiAccountId);
+        if (stored !== null && user.timeSkewMs == null) {
+            user.timeSkewMs = stored;
+            user.timeSkewStored = stored;
+            user.timeSkewStoredFor = user.metaApiAccountId;
+            console.log(`[time-skew] ${userId.slice(0,8)}: restored stored offset ${(stored / 3600000).toFixed(2)}h`);
+        }
     }
     if (user.timeSkewCheckedAt && (Date.now() - user.timeSkewCheckedAt) < TIME_SKEW_TTL_MS) {
         return user.timeSkewMs || 0;
@@ -1376,7 +1422,13 @@ async function getMetaTimeSkewMs(userId, user) {
             }).catch(() => {});
         }
     }
+    const prevSkew = user.timeSkewMs;
     user.timeSkewMs = skew;
+    // Store only a confirmed value: the same as the previous measurement, or a
+    // change that passed the second measurement above. A first measurement
+    // alone (fresh connect without a stored value) is used but not stored, so
+    // a single frozen tick never ends up in Supabase.
+    if (prevSkew != null) saveStoredTimeSkew(userId, user, skew).catch(() => {});
     return skew;
 }
 
@@ -1422,6 +1474,7 @@ function selectTodayDeals(userId, user, wideDeals, fromMs, toMs) {
             const before = user.timeSkewMs || 0;
             user.timeSkewMs = learned;
             user.timeSkewLearnedFor = user.metaApiAccountId;
+            saveStoredTimeSkew(userId, user, learned).catch(() => {});
             console.log(`[time-anomaly] ${userId.slice(0,8)}: new close deal ${d.id} stamped ${d.time} (broker ${d.brokerTime}) while now=${new Date(nowMs).toISOString()}. Counted as today, skew ${(before / 3600000).toFixed(2)}h -> ${(learned / 3600000).toFixed(2)}h`);
             notifyAdmin({
                 subject: `[EmotionLock] Trade with wrong timestamp counted for user ${userId.slice(0,8)}`,
