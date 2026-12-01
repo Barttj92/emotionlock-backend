@@ -6,7 +6,7 @@ const { z } = require('zod');
 let apn = null;
 try { apn = require('@parse/node-apn'); } catch (err) { console.error('apn module unavailable (push disabled):', err.message); }
 const { createClient } = require('@supabase/supabase-js');
-const { verifyAndDecodeNotification: verifyAppleNotification } = require('./apple-notifications');
+const { verifyAndDecodeNotification: verifyAppleNotification, verifyAndDecodeJws: verifyAppleJws } = require('./apple-notifications');
 const lossLimit = require('./lossLimit');
 // Second MT5 provider (D-048, D-050). MetaKit accounts are stored as "mk:<id>"
 // in the MetaAPI account fields; the low-level MetaAPI helpers below hand
@@ -71,8 +71,12 @@ const appleNotificationJsonParser = express.json({ limit: '256kb' });
 // bytes (verified with HMAC before parsing). Account events carry the full
 // account object, hence the larger limit.
 const metakitWebhookRawParser = express.raw({ type: '*/*', limit: '64kb' });
+// /purchase carries a signed StoreKit transaction (JWS with 3 certificates,
+// about 5kb), too close to the 10kb default.
+const purchaseJsonParser = express.json({ limit: '32kb' });
 app.use((req, res, next) => {
     if (req.path === '/apple/notifications') return appleNotificationJsonParser(req, res, next);
+    if (req.path.startsWith('/purchase/')) return purchaseJsonParser(req, res, next);
     if (req.path === '/webhooks/metakit') return metakitWebhookRawParser(req, res, next);
     return defaultJsonParser(req, res, next);
 });
@@ -1715,6 +1719,41 @@ function initUser(userId) {
             lastCurrencyFetchAttempt: null,
         };
     }
+}
+
+// The X-Local-Date header is supplied by the app. Trusting it let a client end
+// the trading day whenever it wanted (any date other than lastReset reset the
+// counters and lifted the lock). The app formats it in Europe/Amsterdam time,
+// so a genuine value always equals the server's own Amsterdam date. Anything
+// else is ignored and the server date is used. Per-user local reset (D-061)
+// will replace this with a server-side time zone, not a client date.
+function sanitizeLocalDate(headerValue) {
+    if (typeof headerValue !== 'string' || headerValue === '') return null;
+    const serverToday = getAmsterdamDateStr();
+    if (headerValue !== serverToday) {
+        debugLog(`[local-date] ignored client date ${String(headerValue).slice(0, 20)} (server ${serverToday})`);
+        return null;
+    }
+    return headerValue;
+}
+
+// Returns the user's state, restored from Supabase when this process has not
+// seen the user yet (first contact after a restart). Every route that reads or
+// changes tokens, limits or the lock must go through this: a bare initUser()
+// gives factory defaults (limit 1, 2 tokens, firstSetupComplete false), and a
+// write based on those overwrote the real values in Supabase.
+async function ensureUserLoaded(userId, localDate = null) {
+    const isNewUser = !userStates[userId]
+        && !(typeof userId === 'string' && (userStates[userId.toUpperCase()] || userStates[userId.toLowerCase()]));
+    initUser(userId);
+    const user = userStates[userId];
+    if (isNewUser) {
+        user._restoring = restoreUserFromSupabase(userId, user, localDate);
+        try { await user._restoring; } finally { user._restoring = null; }
+    } else if (user._restoring) {
+        await user._restoring.catch(() => {});
+    }
+    return user;
 }
 
 function checkDailyReset(user, localDateStr) {
@@ -3484,7 +3523,12 @@ app.get('/status/:userId', statusLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
         const { userId } = req.params;
-        const localDate = req.headers['x-local-date'] || null;
+        // Validate before anything is created: an invalid id used to get a
+        // userStates entry that was never cleaned up.
+        if (!UUID_V4_RE.test(userId)) {
+            return res.status(400).json({ error: 'Invalid userId format.' });
+        }
+        const localDate = sanitizeLocalDate(req.headers['x-local-date']);
         // "New" means no state under any spelling: initUser adopts a state
         // that the startup restore stored in upper case.
         const isNewUser = !userStates[userId]
@@ -3791,7 +3835,7 @@ function handleLossModeSettings(userId, user, body, res) {
 }
 
 // PUBLIC ROUTE: user settings — called by iOS app. UserId is the Keychain UUID (non-guessable).
-app.post('/settings/:userId', settingsLimiter, (req, res) => {
+app.post('/settings/:userId', settingsLimiter, async (req, res) => {
     try {
         const { userId } = req.params;
         if (!UUID_V4_RE.test(userId)) {
@@ -3804,10 +3848,10 @@ app.post('/settings/:userId', settingsLimiter, (req, res) => {
         }
         const { maxTrades, countWinningTrades, limitMode, maxDailyLoss } = parsed.data;
 
-        if (!userStates[userId]) {
-            initUser(userId);
-        }
-        const user = userStates[userId];
+        // Restore from Supabase first. Without this, a settings call as the
+        // first request after a restart worked on factory defaults: a free
+        // limit change (looked like initial setup) and tokens reset to 2.
+        const user = await ensureUserLoaded(userId);
 
         // Loss-limit mode requests are only accepted from supporting app
         // builds while the feature flag is on for this user.
@@ -3908,10 +3952,15 @@ app.post('/settings/:userId', settingsLimiter, (req, res) => {
 app.post('/unlock/:userId', unlockLimiter, async (req, res) => {
     try {
         const { userId } = req.params;
+        if (!UUID_V4_RE.test(userId)) {
+            return res.status(400).json({ error: 'Invalid userId format.' });
+        }
         if (!userStates[userId]) {
             return res.status(404).json({ error: 'User not found. Open the app first.' });
         }
         const user = userStates[userId];
+        // A startup restore may still be loading the real token count.
+        if (user._restoring) await user._restoring.catch(() => {});
         checkWeeklyTokenReset(user, userId);
         // Guard: do not burn a token when the user is not locked. The UI
         // already filters this out, but a race condition between status poll
@@ -4376,7 +4425,7 @@ app.get('/history/:userId', historyLimiter, async (req, res) => {
 
 app.post('/reset-after-onboarding/:userId', async (req, res) => {
     const { userId } = req.params;
-    if (!userId) return res.status(400).json({ error: 'Missing userId' });
+    if (!userId || !UUID_V4_RE.test(userId)) return res.status(400).json({ error: 'Invalid userId format.' });
 
     // F1: Require the caller to echo the userId in the request body.
     // This proves possession of the userId at both the URL and body level,
@@ -4769,7 +4818,45 @@ const purchaseSchema = z.object({
     // activation month to the real purchase moment, so a restore on a new
     // install or a new Keychain userId never grants a fresh 30 days.
     licensePurchaseDate:   z.number().int().positive().optional(),
+    // StoreKit 2 VerificationResult.jwsRepresentation: Apple's signed copy of
+    // the transaction. Verified against Apple Root CA G3; when present and
+    // valid, its values replace the ones the app sent in plain JSON.
+    signedTransaction:     z.string().min(20).max(20000).optional(),
 });
+
+// Purchase verification (audit 29 nov, H1). Before this the backend took the
+// app's word for a purchase. Rollout: builds before 2.19 send no
+// signedTransaction, so by default an unverified purchase is still accepted
+// and logged. Set PURCHASE_JWS_REQUIRED=1 on Railway once (nearly) everyone
+// runs a build that sends it; then unverified or invalid purchases get a 403.
+const PURCHASE_JWS_REQUIRED = process.env.PURCHASE_JWS_REQUIRED === '1';
+const PRODUCT_BY_TYPE = { license: 'app.emotionlock.mt5license', subscription: 'app.emotionlock.monthly' };
+// Apple's billing retry can keep a subscriber entitled for up to 60 days past
+// expiresDate. Beyond that an old signed transaction proves nothing.
+const MAX_ENTITLED_PAST_EXPIRY_MS = 60 * 24 * 3600 * 1000;
+
+// Returns { ok: true, tx } for a valid Apple transaction that matches the
+// request, { ok: false, reason } otherwise. Pure apart from the JWS check.
+function verifyPurchaseTransaction(userId, body) {
+    if (!body.signedTransaction) return { ok: false, reason: 'no signedTransaction (older app build)' };
+    let tx;
+    try {
+        tx = verifyAppleJws(body.signedTransaction);
+    } catch (e) {
+        return { ok: false, reason: `invalid signature: ${e.message}` };
+    }
+    if (tx.bundleId !== APP_BUNDLE_ID) return { ok: false, reason: `bundleId ${tx.bundleId}` };
+    if (tx.productId !== PRODUCT_BY_TYPE[body.type]) return { ok: false, reason: `product ${tx.productId} for type ${body.type}` };
+    if (String(tx.transactionId) !== String(body.transactionId)) return { ok: false, reason: 'transactionId mismatch' };
+    if (tx.revocationDate) return { ok: false, reason: 'transaction revoked' };
+    // appAccountToken is set on every purchase since it was introduced. If
+    // present it must be this user's id, so a transaction cannot be replayed
+    // onto someone else's account. Older purchases have none (restores).
+    if (tx.appAccountToken && String(tx.appAccountToken).toLowerCase() !== userId.toLowerCase()) {
+        return { ok: false, reason: 'appAccountToken belongs to another user' };
+    }
+    return { ok: true, tx };
+}
 
 // Record an Apple IAP purchase or subscription state change in Supabase so the
 // Command Center and admin tools can see paying users. Without this the backend
@@ -4794,10 +4881,29 @@ app.post('/purchase/:userId', async (req, res) => {
             details: parsed.error.issues.map(i => i.message),
         });
     }
-    const {
+    let {
         productId, transactionId, type, subscriptionStatus, expirationDate, maxTrades,
         originalTransactionId, appAccountToken, limitMode, maxDailyLoss, licensePurchaseDate,
     } = parsed.data;
+
+    const verification = verifyPurchaseTransaction(userId, parsed.data);
+    if (verification.ok) {
+        // Apple's signed values win over the plain JSON copy.
+        const tx = verification.tx;
+        productId = tx.productId;
+        originalTransactionId = tx.originalTransactionId != null ? String(tx.originalTransactionId) : originalTransactionId;
+        appAccountToken = tx.appAccountToken ?? appAccountToken;
+        if (type === 'license' && tx.originalPurchaseDate) licensePurchaseDate = Number(tx.originalPurchaseDate);
+        if (type === 'subscription' && tx.expiresDate) {
+            expirationDate = Number(tx.expiresDate);
+            if (expirationDate + MAX_ENTITLED_PAST_EXPIRY_MS < Date.now()) subscriptionStatus = 'expired';
+        }
+    } else {
+        console.warn(`[purchase] unverified ${type} for ${userId.slice(0, 8)}: ${verification.reason}${PURCHASE_JWS_REQUIRED ? ' (rejected)' : ''}`);
+        if (PURCHASE_JWS_REQUIRED) {
+            return res.status(403).json({ error: 'Purchase could not be verified with Apple.' });
+        }
+    }
 
     try {
         // Require that this userId has already completed profile setup. The
