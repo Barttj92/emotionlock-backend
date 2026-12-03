@@ -635,12 +635,64 @@ async function maybeSendLockReminder(userId, user) {
     if (Date.now() - user.lockPushAt < LOCK_REMINDER_DELAYS_MS[count]) return;
     user.lockReminderCount = count + 1;
     console.log(`[lock-reminder] ${String(userId).slice(0,8)}: app has not checked in since the lock, reminder ${count + 1}/${LOCK_REMINDER_DELAYS_MS.length}`);
+    if (!user.deviceToken) {
+        // No push token (user declined notifications on an app build before
+        // the always-register fix): neither the background wake nor this
+        // reminder can reach the phone, so MT5 stays open until the user
+        // happens to open EmotionLock (42C65965 and 77BFE0CD, 1-3 Dec).
+        // Mail instead, at most once per Amsterdam day.
+        if (count === 0) await sendLockMailNoPush(userId, user).catch(() => {});
+        return;
+    }
     await sendPushNotification(
         user.deviceToken,
         'Your trading apps are not locked yet',
         'You reached your limit today. Open EmotionLock to lock your trading apps.',
         { type: 'lock' }
     );
+}
+
+// Fallback for a lock that cannot reach the phone by push. Once per day per
+// user; the day check survives restarts through email_sends.
+async function sendLockMailNoPush(userId, user) {
+    const short = String(userId).slice(0, 8);
+    const today = getAmsterdamDateStr(new Date());
+    if (user.lockMailDate === today) return;
+    user.lockMailDate = today;
+    const email = await lookupUserEmail(userId);
+    if (!email) {
+        console.log(`[lock-mail] ${short}: no push token and no email on file`);
+        return;
+    }
+    try {
+        const { data } = await supabase
+            .from('email_sends')
+            .select('id')
+            .eq('template_key', 'lock_no_push')
+            .eq('to_email', email)
+            .gte('created_at', new Date(Date.now() - 20 * 3600 * 1000).toISOString())
+            .limit(1);
+        if (Array.isArray(data) && data.length > 0) return;
+    } catch (_) { /* send anyway: a duplicate beats a missed lock */ }
+    const limitText = isLossMode(user)
+        ? `your daily loss limit of ${lossLimit.formatMoney(user.maxDailyLoss, user.accountCurrency)}`
+        : `your limit of ${user.maxTrades} trade${user.maxTrades > 1 ? 's' : ''} today`;
+    const text = [
+        'Hi,',
+        '',
+        `You reached ${limitText}, but your trading apps are not locked yet.`,
+        'Open EmotionLock on your iPhone now and the lock is applied right away.',
+        '',
+        'Why you got this mail: notifications for EmotionLock are turned off on your iPhone, so we could not lock your apps in the background.',
+        'Turn them on in Settings > EmotionLock > Notifications (and keep Background App Refresh on) and the lock will kick in automatically next time.',
+        '',
+        'Bart',
+        'EmotionLock',
+    ].join('\n');
+    const html = text.split('\n').map(l => l ? `<p style="margin:0 0 8px">${l}</p>` : '').join('');
+    const result = await sendUserMail({ to: email, subject: 'Your trading apps are not locked yet', text, html, templateKey: 'lock_no_push' });
+    console.log(`[lock-mail] ${short}: no push token, mail=${result}`);
+    logActivity(userId, 'lock_mail_no_push', { mail: result === 'sent' });
 }
 
 // MT5 connection lost: tell the user (push + mail) and Bart (mail).
@@ -3315,6 +3367,11 @@ async function connectMt5Locked(res, userId, server, login, password) {
             meta_api_account_id: accountId,
             mt5_server: server,
             mt5_login: String(login),
+            // A fresh connect means the account is live again. A stale stamp
+            // from the abandoned-trial sweep kept startup-restore from picking
+            // the user up after a backend restart (929CB198 bought a license,
+            // reconnected, and stayed marked undeployed, 1 Dec).
+            meta_api_undeployed_at: null,
         };
         const isFirstMt5Connect = !savedAccount?.app_trial_started_at;
         if (isFirstMt5Connect) {
