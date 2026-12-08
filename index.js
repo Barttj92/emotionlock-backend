@@ -644,6 +644,13 @@ async function maybeSendLockReminder(userId, user) {
         if (count === 0) await sendLockMailNoPush(userId, user).catch(() => {});
         return;
     }
+    if (user.notificationsAllowed === false && count === 0) {
+        // Token but notifications off (iOS 2.19+): the background wake did
+        // not land (app swiped away or Background App Refresh off) and the
+        // reminder below stays invisible. Mail as well. The push still goes
+        // out, because its content-available part can wake the app.
+        await sendLockMailNoPush(userId, user).catch(() => {});
+    }
     await sendPushNotification(
         user.deviceToken,
         'Your trading apps are not locked yet',
@@ -691,7 +698,7 @@ async function sendLockMailNoPush(userId, user) {
     ].join('\n');
     const html = text.split('\n').map(l => l ? `<p style="margin:0 0 8px">${l}</p>` : '').join('');
     const result = await sendUserMail({ to: email, subject: 'Your trading apps are not locked yet', text, html, templateKey: 'lock_no_push' });
-    console.log(`[lock-mail] ${short}: no push token, mail=${result}`);
+    console.log(`[lock-mail] ${short}: ${user.deviceToken ? 'notifications off' : 'no push token'}, mail=${result}`);
     logActivity(userId, 'lock_mail_no_push', { mail: result === 'sent' });
 }
 
@@ -3493,6 +3500,19 @@ async function restoreUserFromSupabase(userId, user, localDate) {
     // happened to register again.
     if (purchase?.device_token && !user.deviceToken) user.deviceToken = purchase.device_token;
 
+    // Own query (migration 025), same reason as above: a missing column must
+    // not block the MT5 restore. null = app build before 2.19.
+    if (user.notificationsAllowed === undefined) {
+        const { data: notif, error: notifErr } = await supabase
+            .from('purchases')
+            .select('notifications_allowed')
+            .eq('user_id', userId)
+            .maybeSingle();
+        if (!notifErr && typeof notif?.notifications_allowed === 'boolean') {
+            user.notificationsAllowed = notif.notifications_allowed;
+        }
+    }
+
     if (purchase?.emergency_tokens_remaining != null) {
         user.emergencyTokens = purchase.emergency_tokens_remaining;
     }
@@ -4067,6 +4087,10 @@ app.post('/unlock/:userId', unlockLimiter, async (req, res) => {
 const registerDeviceSchema = z.object({
     // APNs device tokens arrive hex encoded (64 chars today, Apple allows longer).
     deviceToken: z.string().min(32).max(200).regex(/^[0-9a-fA-F]+$/),
+    // From iOS 2.19 the app registers for a token also without notification
+    // permission (background lock push), so it reports the permission state.
+    // Absent on older builds: there a token still implies permission.
+    notificationsAllowed: z.boolean().optional(),
 });
 
 app.post('/register-device/:userId', registerDeviceLimiter, async (req, res) => {
@@ -4076,9 +4100,10 @@ app.post('/register-device/:userId', registerDeviceLimiter, async (req, res) => 
     }
     const parsed = registerDeviceSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ error: 'Valid deviceToken required' });
-    const { deviceToken } = parsed.data;
+    const { deviceToken, notificationsAllowed } = parsed.data;
     initUser(userId);
     userStates[userId].deviceToken = deviceToken;
+    if (notificationsAllowed !== undefined) userStates[userId].notificationsAllowed = notificationsAllowed;
     console.log(`User ${userId}: device token registered`);
 
     // Persist the token to Supabase. Without this, the trial-expiry push
@@ -4092,6 +4117,14 @@ app.post('/register-device/:userId', registerDeviceLimiter, async (req, res) => 
         }, { onConflict: 'user_id' });
     } catch (err) {
         console.error(`[register-device] Failed to persist token for ${userId}:`, err.message);
+    }
+    // Separate write (migration 025), so a missing column can never stop the
+    // token itself from being stored.
+    if (notificationsAllowed !== undefined) {
+        const { error: notifErr } = await supabase.from('purchases')
+            .update({ notifications_allowed: notificationsAllowed })
+            .eq('user_id', userId);
+        if (notifErr) console.error(`[register-device] notifications_allowed write failed for ${userId.slice(0, 8)}:`, notifErr.message);
     }
     res.json({ success: true });
 });
@@ -4331,6 +4364,14 @@ app.post('/admin/send-push', async (req, res) => {
         for (const row of rows || []) {
             if (row.user_id) tokenByUserId.set(String(row.user_id).toLowerCase(), row.device_token || null);
         }
+        // iOS 2.19+ has a token also without notification permission; such a
+        // push would show as sent but never appear. Best-effort (migration 025).
+        const notificationsOff = new Set();
+        const { data: notifRows, error: notifErr } = await supabase.from('purchases').select('user_id, notifications_allowed');
+        if (notifErr) console.error('[send-push] notifications_allowed lookup failed:', notifErr.message);
+        for (const row of notifRows || []) {
+            if (row.user_id && row.notifications_allowed === false) notificationsOff.add(String(row.user_id).toLowerCase());
+        }
 
         // Sequential on purpose: current user counts are small (tens, not
         // thousands). If the user base grows a lot, batch these with
@@ -4342,6 +4383,11 @@ app.post('/admin/send-push', async (req, res) => {
             if (!token) {
                 skippedCount++;
                 recipients.push({ user_id: userId, status: 'skipped', error: 'No device token' });
+                continue;
+            }
+            if (notificationsOff.has(userId.toLowerCase())) {
+                skippedCount++;
+                recipients.push({ user_id: userId, status: 'skipped', error: 'Notifications off' });
                 continue;
             }
             const result = await sendPushNotification(token, title, body, { pushSendId, deepLink });
