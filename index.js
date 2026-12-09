@@ -176,9 +176,16 @@ async function logActivity(userId, type, metadata = {}) {
         await supabase.from('activity_events').insert({ user_id: userId, type, metadata });
     } catch (_) { /* best-effort */ }
 }
-async function touchLastSeen(userId) {
+// App version from the X-App-Version header ("2.19"). Anything else is ignored.
+function sanitizeAppVersion(raw) {
+    return (typeof raw === 'string' && /^\d{1,3}(\.\d{1,3}){0,3}$/.test(raw.trim())) ? raw.trim() : null;
+}
+async function touchLastSeen(userId, appVersion = null) {
     try {
-        await supabase.from('purchases').update({ last_seen_at: new Date().toISOString() }).eq('user_id', userId);
+        const now = new Date().toISOString();
+        const fields = { last_seen_at: now };
+        if (appVersion) { fields.app_version = appVersion; fields.app_version_seen_at = now; }
+        await supabase.from('purchases').update(fields).eq('user_id', userId);
     } catch (_) { /* best-effort */ }
 }
 
@@ -3627,9 +3634,14 @@ app.get('/status/:userId', statusLimiter, async (req, res) => {
         const isBackgroundWake = req.headers['x-background-fetch'] === '1';
         if (UUID_V4_RE.test(userId) && !isBackgroundWake) {
             const _nowMs = Date.now();
-            if (!user._lastSeenPersistMs || _nowMs - user._lastSeenPersistMs > 5 * 60 * 1000) {
+            const appVersion = sanitizeAppVersion(req.headers['x-app-version']);
+            // Persist at most every 5 min, or at once when the version changed
+            // (user just updated the app).
+            if (!user._lastSeenPersistMs || _nowMs - user._lastSeenPersistMs > 5 * 60 * 1000
+                || (appVersion && appVersion !== user._appVersion)) {
                 user._lastSeenPersistMs = _nowMs;
-                touchLastSeen(userId);
+                if (appVersion) user._appVersion = appVersion;
+                touchLastSeen(userId, appVersion);
             }
             if (!user._lastSessionMs || _nowMs - user._lastSessionMs > 30 * 60 * 1000) {
                 logActivity(userId, 'app_active', {});
