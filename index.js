@@ -331,6 +331,12 @@ async function saveDailyPnl(userId, user) {
         })
         .eq('user_id', userId);
     if (error) debugLog(`[pnl] save failed for ${userId.slice(0, 8)}: ${error.message}`);
+    // Own call (migration 028), so a missing column never blocks the save above.
+    const { error: losingError } = await supabase
+        .from('purchases')
+        .update({ daily_losing_pnl: user.dailyLosingPnl ?? 0 })
+        .eq('user_id', userId);
+    if (losingError) debugLog(`[pnl] losing save failed for ${userId.slice(0, 8)}: ${losingError.message}`);
 }
 
 async function saveLimitSettings(userId, user) {
@@ -344,6 +350,15 @@ async function saveLimitSettings(userId, user) {
         })
         .eq('user_id', userId);
     if (error) debugLog(`[limit] save failed for ${userId.slice(0, 8)}: ${error.message}`);
+    // Own call (migration 028), so a missing column never blocks the save above.
+    const { error: losingError } = await supabase
+        .from('purchases')
+        .update({
+            loss_losing_only: !!user.lossLosingOnly,
+            pending_loss_losing_only: typeof user.pendingLossLosingOnly === 'boolean' ? user.pendingLossLosingOnly : null,
+        })
+        .eq('user_id', userId);
+    if (losingError) debugLog(`[limit] losing-only save failed for ${userId.slice(0, 8)}: ${losingError.message}`);
 }
 
 async function saveAccountCurrency(userId, currency) {
@@ -374,6 +389,19 @@ async function restoreLossLimitState(userId, user, todayISO) {
         if (data.daily_net_pnl != null) user.dailyNetPnl = Number(data.daily_net_pnl);
         user.lossUnlockPending = data.loss_unlock_pending === true;
     }
+    // "Only count losing trades" (migration 028). Separate query so a missing
+    // column never blocks the restore above.
+    const { data: losing, error: losingError } = await supabase
+        .from('purchases')
+        .select('loss_losing_only, pending_loss_losing_only, daily_losing_pnl')
+        .eq('user_id', userId)
+        .maybeSingle();
+    if (losingError || !losing) return;
+    user.lossLosingOnly = losing.loss_losing_only === true;
+    user.pendingLossLosingOnly = typeof losing.pending_loss_losing_only === 'boolean' ? losing.pending_loss_losing_only : null;
+    if (data.daily_pnl_date === todayISO && losing.daily_losing_pnl != null) {
+        user.dailyLosingPnl = Number(losing.daily_losing_pnl);
+    }
 }
 
 // Fetch the account's deposit currency once (loss limits are expressed in
@@ -403,6 +431,8 @@ async function maybeFetchAccountCurrency(userId, user) {
 // Clears today's loss-mode counters (account switch, onboarding reset).
 function resetDailyPnl(user) {
     user.dailyNetPnl = 0;
+    user.dailyLosingPnl = 0;
+    user.pnlPositionCents = {};
     user.pnlDealIds = new Set();
     user.lossUnlockPending = false;
 }
@@ -1778,6 +1808,12 @@ function initUser(userId) {
             // used for locking when loss mode is effective.
             dailyNetPnl: 0,
             pnlDealIds: new Set(),
+            // "Only count losing trades": sum of today's losing positions
+            // (<= 0) and the per-position totals it is built from.
+            lossLosingOnly: false,
+            pendingLossLosingOnly: null,
+            dailyLosingPnl: 0,
+            pnlPositionCents: {},
             // Set by an emergency unlock in loss mode: one extra trade, the
             // lock can only come back once the next position has closed.
             lossUnlockPending: false,
@@ -1849,6 +1885,11 @@ function checkDailyReset(user, localDateStr) {
         // never be used to escape a lock that is active today.
         if (user.pendingLimitMode && lossLimit.applyPendingLimitMode(user)) {
             console.log(`[limit] ${String(user.userId).slice(0, 8)}: switched to ${user.limitMode} mode at daily reset`);
+            if (user.userId) saveLimitSettings(user.userId, user).catch(() => {});
+        }
+        // Turning "only count losing trades" off waits for the reset too.
+        if (typeof user.pendingLossLosingOnly === 'boolean' && lossLimit.applyPendingLosingOnly(user)) {
+            console.log(`[limit] ${String(user.userId).slice(0, 8)}: lossLosingOnly ${user.lossLosingOnly} at daily reset`);
             if (user.userId) saveLimitSettings(user.userId, user).catch(() => {});
         }
     }
@@ -2255,7 +2296,7 @@ async function checkUserTrades(userId) {
             }
 
             if (isLossMode(user) && !user.isLocked && !user.lossUnlockPending
-                && lossLimit.isLossLimitReached(user.dailyNetPnl, user.maxDailyLoss)) {
+                && lossLimit.isLossLimitReached(lossLimit.limitPnl(user), user.maxDailyLoss)) {
                 // Always push, same as the trade-mode seed path above.
                 user.isLocked = true;
                 user.wasLockedToday = true;
@@ -2408,8 +2449,8 @@ async function checkUserTrades(userId) {
                 user.isLocked = true;
                 user.wasLockedToday = true;
                 const limitText = lossLimit.formatMoney(user.maxDailyLoss, user.accountCurrency);
-                logActivity(userId, 'loss_limit_reached', { max: user.maxDailyLoss, pnl: user.dailyNetPnl, currency: user.accountCurrency });
-                console.log(`User ${userId}: loss limit reached (${user.dailyNetPnl} of -${user.maxDailyLoss}), sending push`);
+                logActivity(userId, 'loss_limit_reached', { max: user.maxDailyLoss, pnl: user.dailyNetPnl, losingPnl: user.dailyLosingPnl, losingOnly: !!user.lossLosingOnly, currency: user.accountCurrency });
+                console.log(`User ${userId}: loss limit reached (${lossLimit.limitPnl(user)} of -${user.maxDailyLoss}${user.lossLosingOnly ? ', losing trades only' : ''}), sending push`);
                 await sendLockPush(
                     user,
                     `You've reached your daily loss limit of ${limitText}. ${LOCK_PUSH_SUFFIX}`
@@ -2418,7 +2459,7 @@ async function checkUserTrades(userId) {
         }
         if (pnlChanged || positionClosed) {
             saveDailyPnl(userId, user).catch(() => {});
-            console.log(`[pnl-shadow] ${userId.slice(0,8)}: dailyNetPnl=${user.dailyNetPnl} mode=${isLossMode(user) ? 'loss' : 'trades'} trades=${user.tradesCount} locked=${user.isLocked}`);
+            console.log(`[pnl-shadow] ${userId.slice(0,8)}: dailyNetPnl=${user.dailyNetPnl} losing=${user.dailyLosingPnl} mode=${isLossMode(user) ? 'loss' : 'trades'} trades=${user.tradesCount} locked=${user.isLocked}`);
         }
 
         user.lastDealCheck = new Date().toISOString();
@@ -3592,7 +3633,7 @@ async function restoreUserFromSupabase(userId, user, localDate) {
         console.log(`[status] Restored ${tradeData.daily_trades_count} trades for ${userId} (date: ${todayISO})`);
     }
     if (isLossMode(user) && !user.lossUnlockPending
-        && lossLimit.isLossLimitReached(user.dailyNetPnl, user.maxDailyLoss)) {
+        && lossLimit.isLossLimitReached(lossLimit.limitPnl(user), user.maxDailyLoss)) {
         user.isLocked = true;
         user.wasLockedToday = true;
     }
@@ -3777,6 +3818,8 @@ const settingsSchema = z.object({
     maxDailyLoss: z.number()
         .refine(lossLimit.isValidMaxDailyLoss, { message: `maxDailyLoss must be between ${lossLimit.MAX_DAILY_LOSS_MIN} and ${lossLimit.MAX_DAILY_LOSS_MAX} with at most 2 decimals` })
         .optional(),
+    // Loss mode only: measure the limit against losing trades only.
+    lossLosingOnly: z.boolean().optional(),
 });
 
 // Serialized loss-limit state for /status and /settings responses.
@@ -3785,6 +3828,11 @@ function lossLimitStatusFields(user) {
         limitMode: isLossMode(user) ? 'loss' : 'trades',
         maxDailyLoss: user.maxDailyLoss ?? null,
         dailyNetPnl: user.dailyNetPnl ?? 0,
+        // "Only count losing trades": the option, a scheduled off for the
+        // next reset, and today's sum of losing trades (<= 0).
+        lossLosingOnly: !!user.lossLosingOnly,
+        pendingLossLosingOnly: typeof user.pendingLossLosingOnly === 'boolean' ? user.pendingLossLosingOnly : null,
+        dailyLosingPnl: user.dailyLosingPnl ?? 0,
         accountCurrency: user.accountCurrency ?? null,
         pendingLimitMode: user.pendingLimitMode ?? null,
         pendingLimitValue: user.pendingLimitValue ?? null,
@@ -3802,7 +3850,8 @@ function isFreeInitialLimitSetup(user) {
     return !user.firstSetupComplete
         && !user.isLocked
         && user.tradesCount === 0
-        && lossLimit.toCents(user.dailyNetPnl ?? 0) === 0;
+        && lossLimit.toCents(user.dailyNetPnl ?? 0) === 0
+        && lossLimit.toCents(user.dailyLosingPnl ?? 0) === 0;
 }
 
 // Spend one emergency token for a limit change. Returns an error body or null.
@@ -3871,7 +3920,7 @@ function applyMaxDailyLossChange(userId, user, maxDailyLoss) {
     const wasLocked = user.isLocked;
     user.maxDailyLoss = maxDailyLoss;
     user.firstSetupComplete = true;
-    if (lossLimit.isLossLimitReached(user.dailyNetPnl, user.maxDailyLoss)) {
+    if (lossLimit.isLossLimitReached(lossLimit.limitPnl(user), user.maxDailyLoss)) {
         user.isLocked = true;
         user.wasLockedToday = true;
         user.emergencyUnlocked = false;
@@ -3883,10 +3932,27 @@ function applyMaxDailyLossChange(userId, user, maxDailyLoss) {
     return null;
 }
 
+// "Only count losing trades" toggle. On is stricter and applies now (and may
+// lock right away); off waits for the daily reset (see lossLimit.js).
+// Returns an error body or null. Mutates user.
+function applyLosingOnlyChange(user, value) {
+    if ((user.limitMode || lossLimit.DEFAULT_LIMIT_MODE) !== 'loss') {
+        return { error: 'wrong_mode', message: 'This option is only available with a daily loss limit.' };
+    }
+    lossLimit.applyLosingOnlyRequest(user, value, { freeSetup: isFreeInitialLimitSetup(user) });
+    if (user.lossLosingOnly && !user.isLocked && !user.lossUnlockPending
+        && lossLimit.isLossLimitReached(lossLimit.limitPnl(user), user.maxDailyLoss)) {
+        user.isLocked = true;
+        user.wasLockedToday = true;
+        user.emergencyUnlocked = false;
+    }
+    return null;
+}
+
 // /settings branch for requests that carry limitMode and/or maxDailyLoss.
 // A plain maxTrades change in trade mode keeps using the original handler.
 function handleLossModeSettings(userId, user, body, res) {
-    const { limitMode, maxTrades, maxDailyLoss, countWinningTrades } = body;
+    const { limitMode, maxTrades, maxDailyLoss, countWinningTrades, lossLosingOnly } = body;
     const modeBefore = user.limitMode || lossLimit.DEFAULT_LIMIT_MODE;
     if (limitMode !== undefined) {
         const err = applyLimitModeRequest(user, { limitMode, maxTrades, maxDailyLoss });
@@ -3899,6 +3965,14 @@ function handleLossModeSettings(userId, user, body, res) {
         const err = applyMaxDailyLossChange(userId, user, maxDailyLoss);
         if (err) return res.status(400).json(err);
     }
+    if (lossLosingOnly !== undefined) {
+        const wasLocked = user.isLocked;
+        const err = applyLosingOnlyChange(user, lossLosingOnly);
+        if (err) return res.status(400).json(err);
+        if (!wasLocked && user.isLocked) {
+            sendLockPush(user, `You've reached your daily loss limit of ${lossLimit.formatMoney(user.maxDailyLoss, user.accountCurrency)}. ${LOCK_PUSH_SUFFIX}`).catch(() => {});
+        }
+    }
     if (countWinningTrades !== undefined) user.countWinningTrades = countWinningTrades;
 
     saveLimitSettings(userId, user).catch(() => {});
@@ -3909,6 +3983,7 @@ function handleLossModeSettings(userId, user, body, res) {
     }).eq('user_id', userId).then(() => {}).catch(() => {});
     logActivity(userId, 'limit_settings_changed', {
         limitMode: user.limitMode, maxDailyLoss: user.maxDailyLoss, pendingLimitMode: user.pendingLimitMode,
+        lossLosingOnly: !!user.lossLosingOnly, pendingLossLosingOnly: user.pendingLossLosingOnly ?? null,
     });
 
     return res.json({
@@ -3944,7 +4019,8 @@ app.post('/settings/:userId', settingsLimiter, async (req, res) => {
 
         // Loss-limit mode requests are only accepted from supporting app
         // builds while the feature flag is on for this user.
-        const wantsLossFeature = limitMode !== undefined || maxDailyLoss !== undefined;
+        const wantsLossFeature = limitMode !== undefined || maxDailyLoss !== undefined
+            || parsed.data.lossLosingOnly !== undefined;
         if (wantsLossFeature) {
             if (!isLossModeAvailable(req, userId)) {
                 return res.status(403).json({ error: 'loss_mode_unavailable', message: 'This setting is not available yet.' });
@@ -4179,6 +4255,8 @@ app.get('/admin/user-state/:userId', async (req, res) => {
         effectiveLimitMode: isLossMode(user) ? 'loss' : 'trades',
         maxDailyLoss: user.maxDailyLoss,
         dailyNetPnl: user.dailyNetPnl,
+        dailyLosingPnl: user.dailyLosingPnl,
+        lossLosingOnly: !!user.lossLosingOnly,
         accountCurrency: user.accountCurrency,
         pendingLimitMode: user.pendingLimitMode,
         pendingLimitValue: user.pendingLimitValue,
@@ -4263,6 +4341,8 @@ app.get('/admin/user-states', (req, res) => {
         limitMode: u.limitMode,
         maxDailyLoss: u.maxDailyLoss,
         dailyNetPnl: u.dailyNetPnl,
+        dailyLosingPnl: u.dailyLosingPnl,
+        lossLosingOnly: !!u.lossLosingOnly,
         accountCurrency: u.accountCurrency,
     }));
     res.json({ count: states.length, users: states });
@@ -5193,10 +5273,12 @@ app.post('/purchase/:userId', async (req, res) => {
             const grantsAccess = hasLicense && (subActive || isActivationPeriodActive(freshState));
             if (!accessBefore && trialExpired && grantsAccess && userStates[userId]) {
                 const u = userStates[userId];
-                if (u.isLocked || u.tradesCount > 0 || (isLossMode(u) && u.dailyNetPnl < 0)) {
+                if (u.isLocked || u.tradesCount > 0 || (isLossMode(u) && (u.dailyNetPnl < 0 || u.dailyLosingPnl < 0))) {
                     // Loss mode: same fresh start. pnlDealIds stays, so today's
                     // earlier deals are not counted again.
                     u.dailyNetPnl = 0;
+                    u.dailyLosingPnl = 0;
+                    u.pnlPositionCents = {};
                     u.lossUnlockPending = false;
                     saveDailyPnl(userId, u).catch(() => {});
                     console.log(`[purchase] Post-trial activation reset for ${userId.slice(0,8)}: clearing lock + trade count`);

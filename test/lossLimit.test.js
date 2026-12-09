@@ -136,3 +136,91 @@ test('formatMoney', () => {
     assert.equal(L.formatMoney(99.5, 'EUR'), '99.50 EUR');
     assert.equal(L.formatMoney(150, null), '150');
 });
+
+// ── "Only count losing trades" (lossLosingOnly) ────────────────────────────
+
+const close = (id, positionId, profit, extra = {}) =>
+    deal(id, 'DEAL_TYPE_SELL', { entryType: 'DEAL_ENTRY_OUT', positionId, profit, ...extra });
+
+test('customer example: +3000 then -1000 locks with losing-only, not with net', () => {
+    const user = { dailyNetPnl: 0, maxDailyLoss: 1000, isLocked: false };
+    L.applyDealsToPnl(user, [close('w', 'p1', 3000)]);
+    L.applyDealsToPnl(user, [close('l', 'p2', -1000)]);
+    assert.equal(user.dailyNetPnl, 2000);
+    assert.equal(user.dailyLosingPnl, -1000);
+    user.lossLosingOnly = false;
+    assert.equal(L.decideLossLock({ ...user }, { positionClosed: true, pnlChanged: true }), 'none');
+    user.lossLosingOnly = true;
+    assert.equal(L.decideLossLock(user, { positionClosed: true, pnlChanged: true }), 'lock');
+});
+
+test('losing trades add up across the day, winners in between are ignored', () => {
+    const user = { dailyNetPnl: 0, maxDailyLoss: 1000, lossLosingOnly: true };
+    L.applyDealsToPnl(user, [close('a', 'p1', -600), close('b', 'p2', 2000), close('c', 'p3', -400)]);
+    assert.equal(user.dailyNetPnl, 1000);
+    assert.equal(user.dailyLosingPnl, -1000);
+    assert.equal(L.isLimitReached({ ...user, limitMode: 'loss' }, true), true);
+});
+
+test('a trade is one position: entry commission of a winner is not a loss', () => {
+    const user = { dailyNetPnl: 0 };
+    L.applyDealsToPnl(user, [deal('in', 'DEAL_TYPE_BUY', { entryType: 'DEAL_ENTRY_IN', positionId: 'p1', profit: 0, commission: -3 })]);
+    assert.equal(user.dailyLosingPnl, -3); // open position, only costs so far
+    L.applyDealsToPnl(user, [close('out', 'p1', 100, { commission: -3 })]);
+    assert.equal(user.dailyLosingPnl, 0);
+    assert.equal(user.dailyNetPnl, 94);
+});
+
+test('a losing trade counts with its fees', () => {
+    const user = { dailyNetPnl: 0 };
+    L.applyDealsToPnl(user, [
+        deal('in', 'DEAL_TYPE_BUY', { entryType: 'DEAL_ENTRY_IN', positionId: 'p1', profit: 0, commission: -3 }),
+        close('out', 'p1', -50, { commission: -3, swap: -1 }),
+    ]);
+    assert.equal(user.dailyLosingPnl, -57);
+});
+
+test('losing-only totals are idempotent and rebuilt by recomputePnl', () => {
+    const user = { dailyNetPnl: 0 };
+    const batch = [close('a', 'p1', -200), close('b', 'p2', 500)];
+    L.applyDealsToPnl(user, batch);
+    L.applyDealsToPnl(user, batch);
+    assert.equal(user.dailyLosingPnl, -200);
+    L.recomputePnl(user, [...batch, close('c', 'p3', -50)]);
+    assert.equal(user.dailyLosingPnl, -250);
+    assert.equal(user.dailyNetPnl, 250);
+});
+
+test('limitPnl follows the option', () => {
+    assert.equal(L.limitPnl({ dailyNetPnl: 200, dailyLosingPnl: -300 }), 200);
+    assert.equal(L.limitPnl({ dailyNetPnl: 200, dailyLosingPnl: -300, lossLosingOnly: true }), -300);
+    assert.equal(L.limitPnl({ lossLosingOnly: true }), 0);
+});
+
+test('turning losing-only on is immediate, off waits for the reset', () => {
+    const user = { lossLosingOnly: false, pendingLossLosingOnly: null };
+    L.applyLosingOnlyRequest(user, true);
+    assert.equal(user.lossLosingOnly, true);
+    L.applyLosingOnlyRequest(user, false);
+    assert.equal(user.lossLosingOnly, true);
+    assert.equal(user.pendingLossLosingOnly, false);
+    L.applyLosingOnlyRequest(user, true); // cancels the scheduled off
+    assert.equal(user.pendingLossLosingOnly, null);
+    L.applyLosingOnlyRequest(user, false);
+    assert.equal(L.applyPendingLosingOnly(user), true);
+    assert.equal(user.lossLosingOnly, false);
+    assert.equal(user.pendingLossLosingOnly, null);
+});
+
+test('turning losing-only off is immediate during the free first setup', () => {
+    const user = { lossLosingOnly: true, pendingLossLosingOnly: null };
+    L.applyLosingOnlyRequest(user, false, { freeSetup: true });
+    assert.equal(user.lossLosingOnly, false);
+    assert.equal(user.pendingLossLosingOnly, null);
+});
+
+test('emergency unlock with losing-only: a winning extra trade still relocks', () => {
+    const user = { dailyNetPnl: 0, maxDailyLoss: 1000, lossLosingOnly: true, isLocked: false, lossUnlockPending: true };
+    L.applyDealsToPnl(user, [close('a', 'p1', -1000), close('b', 'p2', 300)]);
+    assert.equal(L.decideLossLock(user, { positionClosed: true, pnlChanged: true }), 'lock');
+});

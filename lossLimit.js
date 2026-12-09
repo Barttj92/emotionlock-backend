@@ -9,6 +9,12 @@
 //   'loss':             lock when the realized net P&L of today is at or
 //                       below -maxDailyLoss (account currency)
 //
+// Loss mode has one option, lossLosingOnly ("only count losing trades").
+// When on, the limit is measured against the sum of today's losing trades
+// only: a winning trade never gives extra room. A trade is one position
+// (all its deals of today summed), so the entry commission of a winning
+// trade does not count as a loss. Net P&L is still tracked for display.
+//
 // Loss mode is only effective when the LOSS_MODE_ENABLED feature flag is on.
 // With the flag off every user behaves exactly like before this module
 // existed, even if their Supabase row says limit_mode = 'loss'.
@@ -51,15 +57,32 @@ function dealNetAmount(deal) {
     return fromCents(cents);
 }
 
-// Fold a batch of deals into user.dailyNetPnl. Idempotent: every deal id is
-// counted at most once per day via user.pnlDealIds, so the 60s overlap window
-// of the polling loop never double counts. Mutates user. Returns true when
-// the total changed.
+// Same key the trade counter uses: deals of one position belong together,
+// a deal without positionId is its own trade.
+function pnlPositionKey(deal) {
+    const id = deal.positionId;
+    return id !== undefined && id !== null && id !== '' ? String(id) : `_deal_${deal.id}`;
+}
+
+// Sum of the losing positions of today (<= 0), from user.pnlPositionCents.
+function losingCentsFromPositions(positionCents) {
+    let cents = 0;
+    for (const value of Object.values(positionCents || {})) {
+        if (value < 0) cents += value;
+    }
+    return cents;
+}
+
+// Fold a batch of deals into user.dailyNetPnl and user.dailyLosingPnl.
+// Idempotent: every deal id is counted at most once per day via
+// user.pnlDealIds, so the 60s overlap window of the polling loop never double
+// counts. Mutates user. Returns true when either total changed.
 function applyDealsToPnl(user, deals) {
     if (!Array.isArray(deals) || deals.length === 0) return false;
     if (!(user.pnlDealIds instanceof Set)) user.pnlDealIds = new Set();
     let cents = toCents(finiteOrZero(user.dailyNetPnl));
     let changed = false;
+    let positionsTouched = false;
     for (const deal of deals) {
         if (!deal || deal.id === undefined || deal.id === null) continue;
         if (user.pnlDealIds.has(deal.id)) continue;
@@ -67,11 +90,19 @@ function applyDealsToPnl(user, deals) {
         if (amount === null) continue;
         user.pnlDealIds.add(deal.id);
         if (amount !== 0) {
-            cents += toCents(amount);
+            const amountCents = toCents(amount);
+            cents += amountCents;
+            if (!user.pnlPositionCents || typeof user.pnlPositionCents !== 'object') user.pnlPositionCents = {};
+            const key = pnlPositionKey(deal);
+            user.pnlPositionCents[key] = (user.pnlPositionCents[key] || 0) + amountCents;
+            positionsTouched = true;
             changed = true;
         }
     }
     user.dailyNetPnl = fromCents(cents);
+    if (positionsTouched) {
+        user.dailyLosingPnl = fromCents(losingCentsFromPositions(user.pnlPositionCents));
+    }
     return changed;
 }
 
@@ -79,9 +110,18 @@ function applyDealsToPnl(user, deals) {
 // The seed holds every deal of the day, so it is the source of truth.
 function recomputePnl(user, deals) {
     user.pnlDealIds = new Set();
+    user.pnlPositionCents = {};
     user.dailyNetPnl = 0;
+    user.dailyLosingPnl = 0;
     applyDealsToPnl(user, deals);
     return user.dailyNetPnl;
+}
+
+// The P&L the loss limit is measured against: today's net result, or only
+// today's losing trades when lossLosingOnly is on.
+function limitPnl(user) {
+    if (!user) return 0;
+    return user.lossLosingOnly ? finiteOrZero(user.dailyLosingPnl) : finiteOrZero(user.dailyNetPnl);
 }
 
 function isValidMaxDailyLoss(value) {
@@ -109,7 +149,7 @@ function effectiveLimitMode(user, lossModeEnabled) {
 // In trade mode this is exactly the historical tradesCount >= maxTrades.
 function isLimitReached(user, lossModeEnabled) {
     if (effectiveLimitMode(user, lossModeEnabled) === 'loss') {
-        return isLossLimitReached(user.dailyNetPnl, user.maxDailyLoss);
+        return isLossLimitReached(limitPnl(user), user.maxDailyLoss);
     }
     return user.tradesCount >= user.maxTrades;
 }
@@ -128,7 +168,7 @@ function decideLossLock(user, { positionClosed, pnlChanged }) {
         user.lossUnlockPending = false;
     }
     if (user.isLocked) return 'none';
-    return isLossLimitReached(user.dailyNetPnl, user.maxDailyLoss) ? 'lock' : 'none';
+    return isLossLimitReached(limitPnl(user), user.maxDailyLoss) ? 'lock' : 'none';
 }
 
 // Apply a limit-mode switch that was scheduled for the daily reset.
@@ -156,6 +196,41 @@ function applyPendingLimitMode(user) {
     user.limitMode = mode;
     user.pendingLimitMode = null;
     user.pendingLimitValue = null;
+    return true;
+}
+
+// Change of the "only count losing trades" option (loss mode only).
+// Turning it on is stricter, so it applies right away. Turning it off gives
+// more room, so like a limit-type switch it waits for the daily reset and
+// can never lift today's lock (immediate only during the free first setup).
+// Turning it on again cancels a scheduled off. Mutates user.
+function applyLosingOnlyRequest(user, value, { freeSetup = false } = {}) {
+    if (value === true) {
+        user.lossLosingOnly = true;
+        user.pendingLossLosingOnly = null;
+        return;
+    }
+    if (!user.lossLosingOnly) {
+        user.pendingLossLosingOnly = null;
+        return;
+    }
+    if (freeSetup) {
+        user.lossLosingOnly = false;
+        user.pendingLossLosingOnly = null;
+        return;
+    }
+    user.pendingLossLosingOnly = false;
+}
+
+// Apply a scheduled change of lossLosingOnly at the daily reset. Returns true
+// when something was applied.
+function applyPendingLosingOnly(user) {
+    if (typeof user.pendingLossLosingOnly !== 'boolean') {
+        user.pendingLossLosingOnly = null;
+        return false;
+    }
+    user.lossLosingOnly = user.pendingLossLosingOnly;
+    user.pendingLossLosingOnly = null;
     return true;
 }
 
@@ -193,6 +268,9 @@ module.exports = {
     dealNetAmount,
     applyDealsToPnl,
     recomputePnl,
+    limitPnl,
+    applyLosingOnlyRequest,
+    applyPendingLosingOnly,
     isValidMaxDailyLoss,
     isLossLimitReached,
     effectiveLimitMode,
