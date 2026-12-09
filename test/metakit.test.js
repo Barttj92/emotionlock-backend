@@ -92,3 +92,19 @@ test('useMetaKitFor: MetaKit is the only provider (D-058)', () => {
     assert.strictEqual(metakit.useMetaKitFor('ABC'), true);
     assert.strictEqual('fallbackToMetaApi' in metakit.cfg, false);
 });
+
+test('matchBrokerSymbol: maps reference symbols to broker names (MetaKit support, 9 Dec 2026)', () => {
+    const { matchBrokerSymbol, quoteCandidates } = metakit._test;
+    const exness = ['BTCUSDTm', 'BTCUSDm', 'EURUSDm', 'XAUUSDm', 'GBPUSDm'];
+    assert.strictEqual(matchBrokerSymbol('XAUUSD', exness), 'XAUUSDm');
+    assert.strictEqual(matchBrokerSymbol('BTCUSD', exness), 'BTCUSDm');
+    assert.strictEqual(matchBrokerSymbol('EURUSD', ['EURUSD.f', 'EURUSD']), 'EURUSD');
+    assert.strictEqual(matchBrokerSymbol('XAUUSD', ['XAUUSD.f']), 'XAUUSD.f');
+    assert.strictEqual(matchBrokerSymbol('EURUSD', ['EURUSD+']), 'EURUSD+');
+    assert.strictEqual(matchBrokerSymbol('EURUSD', ['EURUSD-ECN']), 'EURUSD-ECN');
+    assert.strictEqual(matchBrokerSymbol('BTCUSD', ['BTCUSDT']), null);
+    assert.strictEqual(matchBrokerSymbol('XAUUSD', ['GOLD']), null);
+    assert.deepStrictEqual(quoteCandidates(exness, null), ['EURUSDm', 'XAUUSDm', 'BTCUSDm']);
+    assert.deepStrictEqual(quoteCandidates(exness, 'XAUUSDm'), ['XAUUSDm', 'EURUSDm', 'BTCUSDm']);
+    assert.deepStrictEqual(quoteCandidates(['GOLD'], null), []);
+});

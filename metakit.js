@@ -387,6 +387,7 @@ async function startAccount(prefixedId) {
 async function releaseAccount(prefixedId) {
     const r = await mk('DELETE', `/v1/accounts/${toRawId(prefixedId)}`);
     if (r.ok || r.status === 404) {
+        forgetAccountSymbols(toRawId(prefixedId));
         console.log(`[metakit] released account ${prefixedId} (slot freed)`);
         return true;
     }
@@ -550,16 +551,105 @@ async function getCurrency(prefixedId) {
 // clock (labelled UTC), which is what deal times use. Returns
 // { time } in the getServerTime contract, or null when the quote is stale
 // (market closed) or unavailable, so the caller keeps the last known skew.
-const quoteSymbolByAccount = new Map();
+//
+// Symbols differ per broker (XAUUSD can be XAUUSDm, XAUUSD.f, EURUSD+ ...).
+// Guessing names caused a stream of failed /quote calls (MetaKit support,
+// 9 Dec 2026, account 133 with "m" suffixes). So, per account:
+//   1. download the account's symbol list once (refreshed every 24h),
+//   2. map our reference symbols to the broker's real names,
+//   3. call /quote only on those names, at most QUOTE_MAX_TRIES per attempt.
+// After an attempt with no usable quote (weekend, closed market) the account
+// is left alone for QUOTE_COOLDOWN_MS, the caller keeps its last skew.
+const QUOTE_REFERENCE_SYMBOLS = ['EURUSD', 'XAUUSD', 'BTCUSD', 'GBPUSD'];
+const QUOTE_MAX_TRIES = 3;
+const QUOTE_COOLDOWN_MS = 5 * 60 * 1000;
+const SYMBOLS_TTL_MS = 24 * 3600 * 1000;
+const SYMBOLS_RETRY_MS = 10 * 60 * 1000;
+const quoteSymbolByAccount = new Map();   // rawId -> broker symbol that last gave a live quote
+const symbolsByAccount = new Map();       // rawId -> { names: string[] | null, fetchedAt }
+const quoteCooldownUntil = new Map();     // rawId -> ms
+
+// Broker name for a reference symbol: exact match first, otherwise the
+// shortest name that is the reference plus a broker suffix (".f", "+", "m",
+// "-ECN", ...). "BTCUSDT" is not a BTCUSD variant, so a suffix that starts
+// with an uppercase letter only counts after a separator.
+const SUFFIX_RE = /^(?:[._+\-#!~][A-Za-z0-9]{0,8}|[a-z0-9]{1,4})$/;
+function matchBrokerSymbol(reference, names) {
+    if (names.includes(reference)) return reference;
+    const ref = reference.toUpperCase();
+    const hits = names.filter(n => {
+        if (typeof n !== 'string' || !n.toUpperCase().startsWith(ref) || n.length === ref.length) return false;
+        return SUFFIX_RE.test(n.slice(ref.length));
+    });
+    hits.sort((a, b) => a.length - b.length || a.localeCompare(b));
+    return hits[0] || null;
+}
+
+function quoteCandidates(names, cached) {
+    const out = [];
+    if (cached && names.includes(cached)) out.push(cached);
+    for (const ref of QUOTE_REFERENCE_SYMBOLS) {
+        const m = matchBrokerSymbol(ref, names);
+        if (m && !out.includes(m)) out.push(m);
+    }
+    return out.slice(0, QUOTE_MAX_TRIES);
+}
+
+async function accountSymbolNames(rawId) {
+    const now = Date.now();
+    const c = symbolsByAccount.get(rawId);
+    if (c && c.names && now - c.fetchedAt < SYMBOLS_TTL_MS) return c.names;
+    if (c && !c.names && now - c.fetchedAt < SYMBOLS_RETRY_MS) return null;
+    const r = await mkPaged(`/v1/accounts/${rawId}/symbols`);
+    if (!r.ok) {
+        console.log(`[metakit] symbols list HTTP ${r.status} for ${rawId}, retry in ${SYMBOLS_RETRY_MS / 60000} min`);
+        // keep an older list if we had one
+        if (c && c.names) return c.names;
+        symbolsByAccount.set(rawId, { names: null, fetchedAt: now });
+        return null;
+    }
+    const tradable = [];
+    const all = [];
+    for (const item of r.data) {
+        const name = typeof item === 'string' ? item : item && item.symbol;
+        if (typeof name !== 'string' || !name) continue;
+        all.push(name);
+        if (!item || item.trade_mode !== 'disabled') tradable.push(name);
+    }
+    // Prefer symbols that trade (they tick); fall back to all of them.
+    const names = tradable.length ? tradable : all;
+    symbolsByAccount.set(rawId, { names, fetchedAt: now });
+    console.log(`[metakit] symbols for ${rawId}: ${all.length} total, quote candidates ${quoteCandidates(names, null).join(',') || 'none'}`);
+    return names;
+}
+
+function forgetAccountSymbols(rawId) {
+    quoteSymbolByAccount.delete(rawId);
+    symbolsByAccount.delete(rawId);
+    quoteCooldownUntil.delete(rawId);
+}
+
 async function quoteServerTime(prefixedId) {
     const rawId = toRawId(prefixedId);
-    const candidates = [quoteSymbolByAccount.get(rawId), 'EURUSD', 'EURUSD.m', 'EURUSD.r', 'EURUSD+', 'GBPUSD', 'XAUUSD', 'BTCUSD'].filter(Boolean);
-    const tried = new Set();
+    if ((quoteCooldownUntil.get(rawId) || 0) > Date.now()) return null;
+    const names = await accountSymbolNames(rawId);
+    if (!names) return null;
+    const candidates = quoteCandidates(names, quoteSymbolByAccount.get(rawId));
+    if (!candidates.length) {
+        quoteCooldownUntil.set(rawId, Date.now() + SYMBOLS_TTL_MS);
+        console.log(`[metakit] no quote symbol found for ${rawId} (${names.length} symbols), skipping server time for 24h`);
+        return null;
+    }
     for (const symbol of candidates) {
-        if (tried.has(symbol)) continue;
-        tried.add(symbol);
         try {
             const r = await mk('GET', `/v1/accounts/${rawId}/quote?symbol=${encodeURIComponent(symbol)}`, null, 15000);
+            if (r.status === 404) {
+                // Symbol vanished from the account: refresh the list next time.
+                symbolsByAccount.delete(rawId);
+                if (quoteSymbolByAccount.get(rawId) === symbol) quoteSymbolByAccount.delete(rawId);
+                continue;
+            }
+            if (r.status === 409) break; // account not running, no point trying other symbols
             if (!r.ok || !r.json || !r.json.time) continue;
             const t = Date.parse(r.json.time);
             // A plausible live broker clock is within -2h..+4h of real UTC.
@@ -572,9 +662,11 @@ async function quoteServerTime(prefixedId) {
             const QUARTER = 15 * 60 * 1000;
             if (Math.abs(diff - Math.round(diff / QUARTER) * QUARTER) > 3 * 60 * 1000) continue;
             quoteSymbolByAccount.set(rawId, symbol);
+            quoteCooldownUntil.delete(rawId);
             return { time: new Date(t).toISOString() };
         } catch { /* try next symbol */ }
     }
+    quoteCooldownUntil.set(rawId, Date.now() + QUOTE_COOLDOWN_MS);
     return null;
 }
 
@@ -748,5 +840,5 @@ module.exports = {
     runMaintenance,
     summary,
     // exported for tests
-    _test: { mapDeal, mapPosition, mapAccount, amsterdamDayStartMs, findBrokerId },
+    _test: { mapDeal, mapPosition, mapAccount, amsterdamDayStartMs, findBrokerId, matchBrokerSymbol, quoteCandidates },
 };
