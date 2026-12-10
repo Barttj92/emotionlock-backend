@@ -210,7 +210,7 @@ function mapAccount(a) {
 
 // ── Broker lookup (server name -> broker_id) ──────────────────────────────
 const BROKER_CACHE_MS = 6 * 3600 * 1000;
-let brokerCache = { at: 0, byServer: null };
+let brokerCache = { at: 0, byServer: null, nameByServer: null };
 
 // On a miss the list is reloaded, at most once per BROKER_MISS_RELOAD_MS, so a
 // server MetaKit adds during the day works within minutes instead of hours.
@@ -225,11 +225,16 @@ async function loadBrokerIndex(force = false) {
         return null;
     }
     const byServer = new Map();
+    const nameByServer = new Map(); // lower case -> MetaKit's exact spelling
     for (const b of r.data) {
         const servers = (b.servers && Array.isArray(b.servers.MT5)) ? b.servers.MT5 : [];
-        for (const s of servers) byServer.set(String(s).trim().toLowerCase(), b.id);
+        for (const s of servers) {
+            const key = String(s).trim().toLowerCase();
+            byServer.set(key, b.id);
+            nameByServer.set(key, String(s).trim());
+        }
     }
-    brokerCache = { at: Date.now(), byServer };
+    brokerCache = { at: Date.now(), byServer, nameByServer };
     console.log(`[metakit] broker index loaded: ${r.data.length} brokers, ${byServer.size} MT5 servers`);
     return byServer;
 }
@@ -245,6 +250,16 @@ async function findBrokerId(server) {
     }
     if (id !== undefined) unlistedFailedAt.delete(key); // now listed: drop any earlier block
     return id === undefined ? null : id;
+}
+
+// MetaKit's exact spelling of a listed server. MetaKit wants the server name
+// to match exactly: "Opogroup-Server1" for a server listed as
+// "opogroup-Server1" connects to nothing and ends in status error (2026-12-10).
+// Call after findBrokerId(), which loads the index. Unlisted: input as typed.
+function canonicalServer(server) {
+    const typed = String(server || '').trim();
+    const name = brokerCache.nameByServer && brokerCache.nameByServer.get(typed.toLowerCase());
+    return name || typed;
 }
 
 // True when MetaKit's broker list (reloaded at most every 5 minutes on a miss)
@@ -396,6 +411,7 @@ async function releaseAccount(prefixedId) {
 
 async function updateConnection(prefixedId, { server, password }) {
     const brokerId = await findBrokerId(server);
+    server = canonicalServer(server);
     const body = brokerId === null ? { server, password } : { broker_id: brokerId, server, password };
     const r = await mk('PATCH', `/v1/accounts/${toRawId(prefixedId)}`, body);
     if (!r.ok) throw new Error(`MetaKit update account failed: HTTP ${r.status} ${String(r.text).slice(0, 300)}`);
@@ -436,6 +452,10 @@ async function createOrRecoverAccount(server, login, password, userId) {
     const name = `EmotionLock-${userId}`;
     const brokerId = await findBrokerId(server);
     const unlisted = brokerId === null;
+    if (!unlisted && canonicalServer(server) !== String(server).trim()) {
+        console.log(`[metakit] server "${server}" sent as MetaKit spelling "${canonicalServer(server)}"`);
+    }
+    server = canonicalServer(server);
     if (unlisted) {
         const failedAt = unlistedFailedAt.get(String(server).trim().toLowerCase());
         if (!cfg.tryUnlistedServers || (failedAt && Date.now() - failedAt < UNLISTED_RETRY_MS)) {
