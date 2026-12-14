@@ -3072,9 +3072,15 @@ async function sweepWeeklyTokenReset() {
             }
             // Refresh in-memory state if loaded so the next /status returns
             // the swept value immediately.
-            if (userStates[row.user_id]) {
-                userStates[row.user_id].emergencyTokens = DEFAULT_TOKENS;
-                userStates[row.user_id].lastTokenReset = now.toISOString();
+            // userStates is keyed by the app's userId (uppercase UUID), while
+            // purchases.user_id comes back lowercase. Look up both spellings,
+            // otherwise the in-memory state keeps the old token count and
+            // /status keeps showing it until the next server restart.
+            const uid = String(row.user_id);
+            const memKey = [uid.toUpperCase(), uid.toLowerCase(), uid].find(k => userStates[k]);
+            if (memKey) {
+                userStates[memKey].emergencyTokens = DEFAULT_TOKENS;
+                userStates[memKey].lastTokenReset = now.toISOString();
             }
             reset++;
         }
