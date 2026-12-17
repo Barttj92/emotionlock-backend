@@ -11,7 +11,7 @@
 //      the self-referral checks, takes one Apple offer code (20% off the MT5
 //      Activation) from referral_offer_codes and mails it to the friend.
 //   4. The friend buys the license (with or without the code): onLicensePurchased()
-//      creates a EUR 5 reward with status pending, available 14 days later.
+//      creates a EUR 5 reward with status pending, available 30 days later.
 //   5. runReferralJobs() (hourly) makes due rewards available when the license
 //      still stands, and retries friend mails that waited for new codes.
 //   6. A refund or revoke of the license: onLicenseRefunded() voids it.
@@ -21,7 +21,7 @@
 
 const APP_STORE_ID = '6761029186';
 const REWARD_CENTS = 500;
-const HOLD_DAYS = 14;
+const HOLD_DAYS = 30; // D-081: 30 days, Apple refunds can come weeks after purchase
 const FRIEND_MAIL_RETRY_DAYS = 7;
 const LOW_POOL_THRESHOLD = 20;
 const PORTAL_URL = 'https://emotionlock.app/referral';
@@ -123,7 +123,7 @@ function referrerPurchasedMail({ referrerName, friendName, unlockDate }) {
                 `Hi${referrerName ? ` ${referrerName}` : ''},`,
                 '',
                 `${friendName || 'A friend you invited'} just activated EmotionLock. Thanks for spreading the word.`,
-                `Your €5 reward unlocks on ${unlockDate}, after the 14-day refund window.`,
+                `Your €5 reward unlocks on ${unlockDate}, after a 30-day waiting period.`,
             ],
             button: { label: 'View your referrals', url: PORTAL_URL },
         }),

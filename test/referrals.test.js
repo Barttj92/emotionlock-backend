@@ -37,7 +37,7 @@ test('normalizeEmail treats +tags and gmail dots as one inbox', () => {
 
 test('redeemUrl and hold period', () => {
     assert.strictEqual(redeemUrl('ABC123'), 'https://apps.apple.com/redeem?ctx=offercodes&id=6761029186&code=ABC123');
-    assert.strictEqual(availableAt('2027-01-01T10:00:00Z').toISOString(), '2027-01-15T10:00:00.000Z');
+    assert.strictEqual(availableAt('2027-01-01T10:00:00Z').toISOString(), '2027-01-31T10:00:00.000Z');
 });
 
 // ---------- in-memory Supabase fake ----------
@@ -142,7 +142,7 @@ function setup(overrides = {}) {
 
 const friendPurchase = (sb) => sb.db.purchases.find(p => p.user_id === FRIEND.toUpperCase());
 
-test('full flow: link, trial mail, purchase, reward after 14 days', async () => {
+test('full flow: link, trial mail, purchase, reward after 30 days', async () => {
     const { sb, svc, mails, setClock } = setup();
     assert.strictEqual(await svc.onAttribution(FRIEND.toUpperCase(), 'my friend EL-bart'), 'linked');
     assert.strictEqual(await svc.onAttribution(FRIEND.toUpperCase(), 'EL-BART'), 'linked', 'repeat is harmless');
@@ -166,8 +166,11 @@ test('full flow: link, trial mail, purchase, reward after 14 days', async () => 
     assert.strictEqual(mails[1].to, 'bart@example.com');
 
     await svc.runReferralJobs();
-    assert.strictEqual(reward.status, 'pending', 'not before 14 days');
-    setClock('2027-01-19T12:00:01Z');
+    assert.strictEqual(reward.status, 'pending', 'not before 30 days');
+    setClock('2027-01-20T12:00:00Z');
+    await svc.runReferralJobs();
+    assert.strictEqual(reward.status, 'pending', 'still waiting after 15 days');
+    setClock('2027-02-04T12:00:01Z');
     await svc.runReferralJobs();
     assert.strictEqual(reward.status, 'available');
     assert.strictEqual(sb.db.referrals[0].status, 'qualified');
@@ -232,13 +235,13 @@ test('refund before the reward unlocks voids it', async () => {
     assert.strictEqual(sb.db.referrals[0].status, 'void');
 });
 
-test('license gone at day 14 voids the reward', async () => {
+test('license gone at day 30 voids the reward', async () => {
     const { sb, svc, setClock } = setup();
     await svc.onAttribution(FRIEND, 'EL-BART');
     friendPurchase(sb).license_code = 'IAP-9';
     await svc.onLicensePurchased(FRIEND);
     friendPurchase(sb).license_code = null;
-    setClock('2027-01-20T00:00:00Z');
+    setClock('2027-02-05T00:00:00Z');
     await svc.runReferralJobs();
     assert.strictEqual(sb.db.referral_rewards[0].status, 'void');
 });
