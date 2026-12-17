@@ -12,6 +12,8 @@ const lossLimit = require('./lossLimit');
 // in the MetaAPI account fields; the low-level MetaAPI helpers below hand
 // those ids to this module. MT5_PROVIDER=metakit switches all new connects.
 const metakit = require('./metakit');
+// Referral program (D-081): code in "How did you hear about us?", friend code mail, EUR 5 rewards.
+const { createReferrals } = require('./referrals');
 
 // Loss-limit mode feature flag. OFF by default: with the flag off every user
 // keeps the exact trade-count behaviour, and /status, /settings and /unlock
@@ -167,6 +169,15 @@ if (!SUPABASE_URL) {
 }
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// Referral program (D-081). Every hook is a no-op unless REFERRALS_ENABLED=1.
+// The mail helpers are function declarations further down (hoisted).
+const referrals = createReferrals({
+    supabase,
+    sendUserMail: (m) => sendUserMail(m),
+    notifyAdmin: (m) => notifyAdmin(m),
+    notifyAdminOnce: (m) => notifyAdminOnce(m),
+});
 
 // ── Engagement activity logging (spoor 1) ──────────────────────────────────
 // Fire-and-forget: mag NOOIT een request-pad blokkeren of breken. activity_events
@@ -2986,6 +2997,13 @@ setTimeout(() => {
     setInterval(() => runTrialNotificationScheduler().catch(() => {}), 5 * 60 * 1000);
 }, 5 * 60 * 1000);
 
+// Referral program (D-081), hourly: rewards past the 14-day refund window
+// become available, friend mails that waited for new codes are retried.
+setTimeout(() => {
+    referrals.runReferralJobs().catch(e => console.error('[referral] jobs failed:', e.message));
+    setInterval(() => referrals.runReferralJobs().catch(e => console.error('[referral] jobs failed:', e.message)), 60 * 60 * 1000);
+}, 6 * 60 * 1000);
+
 // =====================
 // Weekly token reset sweep
 // =====================
@@ -3456,6 +3474,9 @@ async function connectMt5Locked(res, userId, server, login, password) {
         }
         logActivity(userId, 'mt5_connected', { server, login: String(login) });
         if (isFirstMt5Connect) logActivity(userId, 'trial_started', {});
+        // Referral: mail the friend's 20% code (D-081). After the DB write, so
+        // app_trial_started_at is there. Never touches the MT5 account.
+        if (isFirstMt5Connect) referrals.onTrialStarted(userId).catch(e => console.error('[referral] trial hook failed:', e.message));
         // Trial start (or any MT5 reconnect) is a state change worth invalidating
         // the cache for so the next /status poll sees the fresh values.
         invalidateSubscriptionCache(userId);
@@ -4829,6 +4850,7 @@ app.post('/attribution/:userId', async (req, res) => {
             return res.status(500).json({ error: 'Failed to save. Please try again.' });
         }
         console.log(`[attribution] Recorded source for ${userId}`);
+        referrals.onAttribution(userId, source).catch(e => console.error('[referral] attribution hook failed:', e.message));
         res.json({ success: true });
     } catch (err) {
         console.error(`[attribution] Error for ${userId}:`, err.message);
@@ -5319,6 +5341,7 @@ app.post('/purchase/:userId', async (req, res) => {
         // subsequent /purchase calls for subscription state changes.
         const isFirstLicensePurchase = type === 'license' && (!existing || !existing.license_code);
         if (isFirstLicensePurchase) {
+            referrals.onLicensePurchased(userId).catch(e => console.error('[referral] purchase hook failed:', e.message));
             // Pull profile details so the email is informative without us
             // having to round-trip back from chat to the admin UI. Best
             // effort: if the profile lookup fails we still send the email
@@ -5522,6 +5545,10 @@ async function handleAppleNotification(notification) {
         return;
     }
     invalidateSubscriptionCache(userId);
+
+    if (isLicense && (notificationType === 'REFUND' || notificationType === 'REVOKE')) {
+        referrals.onLicenseRefunded(userId).catch(e => console.error('[referral] refund hook failed:', e.message));
+    }
 
     // 4) For hard-revocation events, undeploy the MetaAPI account NOW (don't
     //    wait for the 48h grace sweep). A refund is the user demanding their
@@ -5835,6 +5862,7 @@ app.post('/profile/:userId', profileLimiter, async (req, res) => {
             if (attrErr) {
                 console.error(`[profile] Attribution upsert failed for ${userId}:`, attrErr.message);
             }
+            referrals.onAttribution(userId, cleanSource).catch(e => console.error('[referral] attribution hook failed:', e.message));
         }
 
         console.log(`[profile] Saved profile for user ${userId}`);
