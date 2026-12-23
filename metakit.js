@@ -212,6 +212,12 @@ function mapAccount(a) {
 const BROKER_CACHE_MS = 6 * 3600 * 1000;
 let brokerCache = { at: 0, byServer: null, nameByServer: null };
 
+// Lookup key: ignores case and spaces, so "FundedNext-Server3" finds MetaKit's
+// "FundedNext-Server 3" (2026-12-23). canonicalServer() restores the spelling.
+function serverKey(server) {
+    return String(server || '').replace(/\s+/g, '').toLowerCase();
+}
+
 // On a miss the list is reloaded, at most once per BROKER_MISS_RELOAD_MS, so a
 // server MetaKit adds during the day works within minutes instead of hours.
 const BROKER_MISS_RELOAD_MS = 5 * 60 * 1000;
@@ -225,11 +231,11 @@ async function loadBrokerIndex(force = false) {
         return null;
     }
     const byServer = new Map();
-    const nameByServer = new Map(); // lower case -> MetaKit's exact spelling
+    const nameByServer = new Map(); // serverKey -> MetaKit's exact spelling
     for (const b of r.data) {
         const servers = (b.servers && Array.isArray(b.servers.MT5)) ? b.servers.MT5 : [];
         for (const s of servers) {
-            const key = String(s).trim().toLowerCase();
+            const key = serverKey(s);
             byServer.set(key, b.id);
             nameByServer.set(key, String(s).trim());
         }
@@ -242,7 +248,7 @@ async function loadBrokerIndex(force = false) {
 async function findBrokerId(server) {
     const index = await loadBrokerIndex();
     if (!index) throw new MetaKitFallbackError('broker_lookup_failed', 'MetaKit broker list could not be read');
-    const key = String(server || '').trim().toLowerCase();
+    const key = serverKey(server);
     let id = index.get(key);
     if (id === undefined) {
         const fresh = await loadBrokerIndex(true);
@@ -258,7 +264,7 @@ async function findBrokerId(server) {
 // Call after findBrokerId(), which loads the index. Unlisted: input as typed.
 function canonicalServer(server) {
     const typed = String(server || '').trim();
-    const name = brokerCache.nameByServer && brokerCache.nameByServer.get(typed.toLowerCase());
+    const name = brokerCache.nameByServer && brokerCache.nameByServer.get(serverKey(typed));
     return name || typed;
 }
 
@@ -440,11 +446,11 @@ function credentialError() {
 
 // Creates the user's MetaKit account, with a safety net:
 // look for an account named EmotionLock-<userId> before creating one.
-const unlistedFailedAt = new Map(); // server (lower case) -> ms of the failed try
+const unlistedFailedAt = new Map(); // serverKey -> ms of the failed try
 const UNLISTED_RETRY_MS = 24 * 3600 * 1000;
 
 function markUnlistedFailed(server, why) {
-    unlistedFailedAt.set(String(server).trim().toLowerCase(), Date.now());
+    unlistedFailedAt.set(serverKey(server), Date.now());
     console.log(`[metakit] unlisted server ${server} did not work (${why}), not retried for 24h`);
 }
 
@@ -457,7 +463,7 @@ async function createOrRecoverAccount(server, login, password, userId) {
     }
     server = canonicalServer(server);
     if (unlisted) {
-        const failedAt = unlistedFailedAt.get(String(server).trim().toLowerCase());
+        const failedAt = unlistedFailedAt.get(serverKey(server));
         if (!cfg.tryUnlistedServers || (failedAt && Date.now() - failedAt < UNLISTED_RETRY_MS)) {
             throw new MetaKitFallbackError('broker_unsupported', `MetaKit does not list server ${server}`);
         }
@@ -467,7 +473,7 @@ async function createOrRecoverAccount(server, login, password, userId) {
     const existing = await listEmotionLockAccounts();
     if (existing === null) throw new MetaKitFallbackError('accounts_unavailable', 'MetaKit account list could not be read');
     const mine = existing.filter(a => String(a.account_name).toLowerCase() === name.toLowerCase());
-    const sameServer = (a) => String(a.server || '').trim().toLowerCase() === String(server).trim().toLowerCase();
+    const sameServer = (a) => serverKey(a.server) === serverKey(server);
     const reusable = mine.filter(a => sameServer(a) && String(a.account_number) === String(login));
     const stale = mine.filter(a => !reusable.includes(a));
 
